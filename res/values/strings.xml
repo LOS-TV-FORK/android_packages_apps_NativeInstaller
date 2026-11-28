@@ -86,6 +86,9 @@
     <string name="inst_err_no_esp">No ESP found, bootloader skipped.</string>
     <string name="inst_err_efi_create">UEFI boot entry creation error.</string>
     <string name="inst_err_efi_order">UEFI boot order error.</string>
+    <string name="inst_err_bios_boot">GRUB BIOS install error (%1$s).</string>
+    <string name="inst_err_slot_full">No free MBR slots (4 primaries, no extended).</string>
+    <string name="inst_err_slot_boot">System landed on a logical partition, BIOS cannot boot it.</string>
     <string name="status_ok">done</string>
     <string name="status_error">error</string>
     <string name="refresh_btn">Refresh</string>

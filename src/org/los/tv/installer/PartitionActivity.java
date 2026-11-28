@@ -45,6 +45,9 @@ public class PartitionActivity extends Activity {
     private long mSelFree = -1;
     private long mAsizeMb = 20480;
     private long mMaxMb = 20480;
+    // Slider glide: animate the value, geometry stays single-sourced
+    // in segments(). Repeats chain from the current frame.
+    private android.animation.ValueAnimator mSizeAnim;
     // Default target: fill the hole, top up to 32G from the partition;
     // a hole over 32G is taken whole. User slider moves override it.
     private static final long DEF_TARGET_MB = 32768;
@@ -81,11 +84,19 @@ public class PartitionActivity extends Activity {
 
         LinearLayout list = findViewById(R.id.list);
         if (!alongside) {
+            java.util.Map<String, String> osByDev =
+                    osMap(getIntent().getStringArrayListExtra(
+                            ScanActivity.EXTRA_SCAN));
             List<String> parts = partitionsOf(disk);
             boolean first = true;
             for (String row : parts) {
                 final String dev = row.split("\\s+")[0];
-                Button b = MainActivity.rowButton(this, row);
+                String label = row;
+                String os = osByDev.get(dev);
+                if (os != null && !os.isEmpty()) {
+                    label += "  [" + os + "]";
+                }
+                Button b = MainActivity.rowButton(this, label);
                 b.setOnClickListener(
                         v -> {
                             Intent i = new Intent(this, ProgressActivity.class);
@@ -190,7 +201,7 @@ public class PartitionActivity extends Activity {
                 return true;
             }
             mLastStep = now;
-            setAsizeMb(mAsizeMb + dir);
+            setAsizeMb(currentAsize() + dir);
             return true;
         });
         mAfterLabel = legendText(list);
@@ -238,7 +249,7 @@ public class PartitionActivity extends Activity {
             } else {
                 i.putExtra("afree", mSelFree);
             }
-            i.putExtra(ModeActivity.EXTRA_ASIZE, (int) mAsizeMb);
+            i.putExtra(ModeActivity.EXTRA_ASIZE, (int) currentAsize());
             copyOpts(mSrc, i);
             startActivity(i);
         });
@@ -346,8 +357,48 @@ public class PartitionActivity extends Activity {
         if (mb > mMaxMb) {
             mb = mMaxMb;
         }
-        mAsizeMb = mb;
-        drawAfter();
+        long from = currentAsize();
+        if (mSizeAnim != null) {
+            mSizeAnim.cancel();
+        }
+        if (from == mb) {
+            mAsizeMb = mb;
+            drawAfter();
+            return;
+        }
+        final long target = mb;
+        mSizeAnim = android.animation.ValueAnimator.ofFloat(from, mb);
+        mSizeAnim.setDuration(180);
+        mSizeAnim.addUpdateListener(a -> {
+            float v = (Float) a.getAnimatedValue();
+            drawAfterAnim(Math.round(v));
+        });
+        mSizeAnim.addListener(
+                new android.animation.AnimatorListenerAdapter() {
+                    @Override
+                    public void onAnimationEnd(
+                            android.animation.Animator animation) {
+                        mAsizeMb = target;
+                        drawAfter();
+                    }
+                });
+        mSizeAnim.start();
+    }
+
+    private long currentAsize() {
+        if (mSizeAnim != null && mSizeAnim.isRunning()) {
+            try {
+                return Math.round((Float) mSizeAnim.getAnimatedValue());
+            } catch (Exception e) {
+                return mAsizeMb;
+            }
+        }
+        return mAsizeMb;
+    }
+
+    private void drawAfterAnim(long animMb) {
+        mAfterBar.setData(mDiskMb, segments(animMb, 1));
+        mAfterLabel.setText(legend(animMb, 1));
     }
 
     private void drawBars() {
@@ -509,9 +560,12 @@ public class PartitionActivity extends Activity {
                     carve = 0;
                 }
                 b.append(" -> ").append(gb(p.endMb - p.startMb - carve))
-                        .append(" + NEW ").append(gb(asizeMb))
-                        .append(" (carve ").append(gb(carve))
-                        .append(" + hole ").append(gb(holeHere)).append(")");
+                        .append(" + NEW ").append(gb(asizeMb));
+                if (holeHere > 0) {
+                    b.append(" (carve ").append(gb(carve))
+                            .append(" + hole ").append(gb(holeHere))
+                            .append(")");
+                }
             }
         }
         // Holes are unpartitioned disk, not free room inside a
@@ -640,6 +694,25 @@ public class PartitionActivity extends Activity {
         }
         Collections.sort(mParts, Comparator.comparingLong(p -> p.startMb));
         Collections.sort(mFrees, Comparator.comparingLong(f -> f.startMb));
+    }
+
+    /** dev -> OS label from cached scan OS lines. */
+    private static java.util.Map<String, String> osMap(
+            java.util.ArrayList<String> lines) {
+        java.util.Map<String, String> out = new java.util.HashMap<>();
+        if (lines == null) {
+            return out;
+        }
+        for (String line : lines) {
+            if (!line.startsWith("OS ")) {
+                continue;
+            }
+            String[] f = line.substring(3).split("\\|", -1);
+            if (f.length >= 4 && f.length >= 2 && !f[1].isEmpty()) {
+                out.put(f[3], f[1]);
+            }
+        }
+        return out;
     }
 
     private void copyOpts(Intent src, Intent dst) {

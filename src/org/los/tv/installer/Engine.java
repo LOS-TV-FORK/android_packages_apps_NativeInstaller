@@ -299,6 +299,12 @@ public final class Engine {
                 return R.string.inst_err_efi_create;
             case "efi_order":
                 return R.string.inst_err_efi_order;
+            case "bios_boot":
+                return R.string.inst_err_bios_boot;
+            case "slot_full":
+                return R.string.inst_err_slot_full;
+            case "slot_boot":
+                return R.string.inst_err_slot_boot;
             case "efi_bin":
                 return R.string.inst_err_efi_bin;
             case "efi_mods":

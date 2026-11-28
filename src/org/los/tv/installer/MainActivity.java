@@ -22,7 +22,7 @@ public class MainActivity extends Activity {
         Button next = findViewById(R.id.primary);
         next.setText(R.string.continue_btn);
         next.setOnClickListener(
-                v -> startActivity(new Intent(this, DiskActivity.class)));
+                v -> startActivity(new Intent(this, ScanActivity.class)));
 
         Button live = findViewById(R.id.secondary);
         live.setText(R.string.welcome_live);

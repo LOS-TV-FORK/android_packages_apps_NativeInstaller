@@ -203,35 +203,59 @@ public final class Main {
         cp(tools + "/bin/mkfs.vfat", pbin + "mkfs.vfat");
         chmod755(pbin + "parted");
         chmod755(pbin + "mkfs.vfat");
+        // Optional on old images: without it only btrfs shrink is
+        // unavailable, everything else must keep working.
+        if (new java.io.File(tools + "/bin/btrfs").exists()) {
+            cp(tools + "/bin/btrfs", pbin + "btrfs");
+            chmod755(pbin + "btrfs");
+        }
         String penv = "LD_LIBRARY_PATH=" + tools + "/lib";
+        // UEFI is priority and owns GPT+ESP. MBR is the fallback for
+        // BIOS boots and msdos disks: the disk keeps its native table,
+        // nothing is ever converted.
+        boolean wantGpt = isUefiBoot();
         if ("disk".equals(mode)) {
             if (execEnv(penv, new String[] {pbin + "parted", "-s", "-a",
-                            "optimal", disk, "mklabel", "gpt"}) != 0) {
+                            "optimal", disk, "mklabel",
+                            wantGpt ? "gpt" : "msdos"}) != 0) {
                 fail("gpt_new");
                 return;
             }
-            if (execEnv(penv, new String[] {pbin + "parted", "-s", "-a",
-                            "optimal", disk, "mkpart", "ESP", "fat32", "1MiB",
-                            "513MiB"}) != 0) {
-                fail("esp_part");
-                return;
-            }
-            execEnv(penv, new String[] {pbin + "parted", "-s", disk, "set",
-                    "1", "esp", "on"});
-            if (execEnv(penv, new String[] {pbin + "parted", "-s", "-a",
-                            "optimal", disk, "mkpart", "system", "ext4",
-                            "513MiB", "100%"}) != 0) {
-                fail("system_part");
-                return;
-            }
-            target = part(disk, 2);
-            esp = part(disk, 1);
-            // Like aaropa: plain dosfstools mkfs.vfat, default sizing
-            // (it picks a FAT32-valid geometry itself).
-            if (execEnv(penv, new String[] {pbin + "mkfs.vfat",
-                            esp}) != 0) {
-                fail("mkfs_esp");
-                return;
+            if (wantGpt) {
+                if (execEnv(penv, new String[] {pbin + "parted", "-s", "-a",
+                                "optimal", disk, "mkpart", "ESP", "fat32",
+                                "1MiB", "513MiB"}) != 0) {
+                    fail("esp_part");
+                    return;
+                }
+                execEnv(penv, new String[] {pbin + "parted", "-s", disk,
+                        "set", "1", "esp", "on"});
+                if (execEnv(penv, new String[] {pbin + "parted", "-s", "-a",
+                                "optimal", disk, "mkpart", "system", "ext4",
+                                "513MiB", "100%"}) != 0) {
+                    fail("system_part");
+                    return;
+                }
+                target = part(disk, 2);
+                esp = part(disk, 1);
+                // Like aaropa: plain dosfstools mkfs.vfat, default sizing
+                // (it picks a FAT32-valid geometry itself).
+                if (execEnv(penv, new String[] {pbin + "mkfs.vfat",
+                                esp}) != 0) {
+                    fail("mkfs_esp");
+                    return;
+                }
+            } else {
+                if (execEnv(penv, new String[] {pbin + "parted", "-s", "-a",
+                                "optimal", disk, "mkpart", "primary",
+                                "ext4", "1MiB", "100%"}) != 0) {
+                    fail("system_part");
+                    return;
+                }
+                target = part(disk, 1);
+                esp = null;
+                execEnv(penv, new String[] {pbin + "parted", "-s", disk,
+                        "set", "1", "boot", "on"});
             }
         } else if ("alongside".equals(mode)) {
             String[] ae = alongside(disk, job, pbin, penv,
@@ -244,6 +268,18 @@ public final class Main {
         } else {
             target = disk;
             esp = findEsp(disk);
+            if (!isUefiBoot()) {
+                // BIOS part-mode: the formatted partition must carry
+                // the boot flag, nobody else sets it.
+                String wd = wholeDisk(disk);
+                String tbl = tableOf(execParted(pbin, penv, wd));
+                if (tbl.contains("msdos")) {
+                    String num =
+                            target.replaceAll("^.*?(\\d+)$", "$1");
+                    execEnv(penv, new String[] {pbin + "parted", "-s",
+                            wd, "set", num, "boot", "on"});
+                }
+            }
         }
         log("PART " + target + " " + (esp == null ? "none" : esp));
         log("PCT 10");
@@ -501,6 +537,15 @@ public final class Main {
         new java.io.File(mnt + "/boot/grub/i386-pc").mkdirs();
         execGlob(PRE + "/bios/*.mod", mnt + "/boot/grub/i386-pc/");
         log("OK bioscfg");
+        // UEFI owns the boot when present (priority); BIOS embedding
+        // only when firmware has no NVRAM at all.
+        if (!isUefiBoot()) {
+            if (!installGrubBios(disk, pbin, penv)) {
+                failArg("bios_boot", biosFail);
+                return;
+            }
+            log("OK biosboot");
+        }
         log("PCT 95");
 
         exec(new String[] {"umount", mnt});
@@ -921,6 +966,75 @@ public final class Main {
         }
     }
 
+    /** Whole disk for a partition node (sdb4 -> sdb). */
+    private static String wholeDisk(String dev) {
+        String base = new java.io.File(dev).getName();
+        String wd = base.replaceFirst("p?\\d+$", "");
+        if (wd.endsWith("p")) {
+            wd = wd.substring(0, wd.length() - 1);
+        }
+        if (wd.isEmpty()) {
+            return dev;
+        }
+        return "/dev/block/" + wd;
+    }
+
+    /** Embed GRUB BIOS: boot.img code into the MBR gap (first 440
+     * bytes, table untouched) + core.img right after it. Fails loudly
+     * when the post-MBR gap cannot hold core.img (foreign 63-sector
+     * alignment) instead of writing a brick. */
+    private static String biosFail = "";
+
+    private static boolean installGrubBios(
+            String disk, String pbin, String penv) {
+        disk = wholeDisk(disk);
+        java.io.File core = new java.io.File(PRE + "/bios/core.img");
+        long coreSectors = (core.length() + 511) / 512;
+        if (coreSectors <= 0) {
+            biosFail = "no core.img in payload";
+            return false;
+        }
+        String print = execParted(pbin, penv, disk);
+        double firstStart = -1;
+        for (String line : print.split("\n")) {
+            String[] f = line.trim().split("\\s+");
+            if (f.length < 3) {
+                continue;
+            }
+            try {
+                Integer.parseInt(f[0]);
+            } catch (Exception e) {
+                continue;
+            }
+            try {
+                double s = parseMib(f[1]);
+                if (firstStart < 0 || s < firstStart) {
+                    firstStart = s;
+                }
+            } catch (Exception ignored) {
+            }
+        }
+        long gapSectors = firstStart < 0 ? 0 : (long) (firstStart * 2048);
+        if (gapSectors < coreSectors + 1) {
+            biosFail = "post-MBR gap " + gapSectors + " sectors < core "
+                    + coreSectors + " (print bytes=" + print.length() + ")";
+            return false;
+        }
+        if (execEnv(penv, new String[] {"dd",
+                        "if=" + PRE + "/bios/boot.img", "of=" + disk,
+                        "bs=440", "count=1", "conv=notrunc"}) != 0) {
+            biosFail = "boot.img dd failed";
+            return false;
+        }
+        if (execEnv(penv, new String[] {"dd",
+                        "if=" + PRE + "/bios/core.img", "of=" + disk,
+                        "bs=512", "seek=1"}) != 0) {
+            biosFail = "core.img dd failed";
+            return false;
+        }
+        return true;
+    }
+
     /** Mount an ISO file ro via loop. Returns mountpoint or null. */
     private static String mountIsoLoop(String iso) {
         new java.io.File(WORK + "isomnt").mkdirs();
@@ -1069,6 +1183,11 @@ public final class Main {
         try {
             cp(tools + "/bin/parted", pbin + "parted");
             chmod755(pbin + "parted");
+            // btrfs usage queries need the tool staged too (USE lines).
+            if (new java.io.File(tools + "/bin/btrfs").exists()) {
+                cp(tools + "/bin/btrfs", pbin + "btrfs");
+                chmod755(pbin + "btrfs");
+            }
         } catch (Exception e) {
             log("DBG parted setup: " + e);
         }
@@ -1159,12 +1278,46 @@ public final class Main {
      * only already-mounted media (no sweep): the live system booted
      * from it, so it is usually right here.
      */
+    private static long readLong(String path) {
+        try {
+            return Long.parseLong(readFirst(path));
+        } catch (Exception e) {
+            return -1;
+        }
+    }
+
     private static void payloadMin() {
-        // Cheap sweeps first: findViaCmdline mounts every partition and
-        // costs ~25s, so it stays a fallback for media the sweep misses.
-        // (Loop-booted payloads like this box stay unresolved here;
-        // the install path resolves them with its full media sweep and
-        // enforces the minimum itself.)
+        // Fastest truth: the live system runs from a loop-mounted
+        // payload image. Its block size + buffer ~= real minimum, no
+        // mounts or media sweeps needed.
+        try {
+            String[] devs = new java.io.File("/sys/block").list();
+            if (devs != null) {
+                long best = 0;
+                for (String l : devs) {
+                    if (!l.startsWith("loop")) {
+                        continue;
+                    }
+                    String bf = readFirst(
+                            "/sys/block/" + l + "/loop/backing_file");
+                    if (bf != null && bf.contains("system.")) {
+                        long mb = readLong(
+                                "/sys/block/" + l + "/size") / 2048;
+                        if (mb > best) {
+                            best = mb;
+                        }
+                    }
+                }
+                if (best > 0) {
+                    log("MIN " + Math.max(best + 512, 1024));
+                    return;
+                }
+            }
+        } catch (Exception ignored) {
+        }
+        // Cheap sweeps last (findViaCmdline mounts every partition and
+        // costs ~25s; the install path resolves loop media with its
+        // full sweep and enforces the minimum itself).
         String[] roots = {"/mnt", "/cdrom", "/boot"};
         try {
             BufferedReader mounts =
@@ -1318,8 +1471,9 @@ public final class Main {
             }
             String hit = classifyOs(WORK + "scan", t);
             // Used space for the shrink math (df on the ro mount:
-            // instant, any filesystem).
-            long usedMb = diskUsedMb(WORK + "scan");
+            // instant, any filesystem; btrfs lies to df, ask it).
+            long usedMb = "btrfs".equals(t) ? btrfsUsedMb(WORK + "scan")
+                    : diskUsedMb(WORK + "scan");
             if (usedMb >= 0) {
                 log("USE " + d + " " + usedMb);
             }
@@ -1351,9 +1505,62 @@ public final class Main {
             if (!ok) {
                 return -1;
             }
-            long used = diskUsedMb(mnt);
+            long used;
+            if ("btrfs".equals(fstype)) {
+                used = btrfsUsedMb(mnt);
+            } else {
+                used = diskUsedMb(mnt);
+            }
             execQuiet(new String[] {"umount", mnt});
             return used;
+        } catch (Exception e) {
+            return -1;
+        }
+    }
+
+    /** Used MiB via `btrfs filesystem usage` on an already-mounted
+     * path (toybox df misreads btrfs statvfs), or -1. */
+    private static long btrfsUsedMb(String mnt) {
+        try {
+            if (!new java.io.File(WORK + "bin/btrfs").exists()) {
+                return -1;
+            }
+            String ld = "LD_LIBRARY_PATH=" + PRE + "/../tools/lib";
+            String u = outEnv(ld, new String[] {WORK + "bin/btrfs",
+                    "filesystem", "usage", mnt});
+            for (String line : u.split("\n")) {
+                line = line.trim();
+                if (line.startsWith("Used:")) {
+                    String[] f = line.split("\\s+");
+                    if (f.length >= 2) {
+                        return parseSizeMb(f[1]);
+                    }
+                    break;
+                }
+            }
+        } catch (Exception ignored) {
+        }
+        return -1;
+    }
+
+    /** "1202.72MiB"/"5G"/"512KiB" -> MiB, or -1. */
+    private static long parseSizeMb(String s) {
+        try {
+            String t = s.trim().toUpperCase(java.util.Locale.US);
+            double mult = 1;
+            if (t.endsWith("GIB") || t.endsWith("GB")) {
+                mult = 1024;
+            } else if (t.endsWith("MIB") || t.endsWith("MB")
+                    || t.endsWith("M")) {
+                mult = 1;
+            } else if (t.endsWith("KIB") || t.endsWith("KB")
+                    || t.endsWith("K")) {
+                mult = 1.0 / 1024;
+            } else if (t.endsWith("TIB") || t.endsWith("TB")) {
+                mult = 1024 * 1024;
+            }
+            double v = Double.parseDouble(t.replaceAll("[^0-9.]", ""));
+            return (long) (v * mult);
         } catch (Exception e) {
             return -1;
         }
@@ -1795,7 +2002,9 @@ public final class Main {
                 }
                 grub.append("menuentry '").append(label).append("' {\n");
                 grub.append("  insmod part_msdos\n  insmod part_gpt\n");
-                grub.append("  insmod chain\n");
+                grub.append("  insmod chain\n  insmod drivemap\n");
+                grub.append("  insmod ntfs\n  insmod search\n");
+                grub.append("  insmod search_fs_uuid\n");
                 grub.append("  search --no-floppy --fs-uuid --set=root ")
                         .append(puuid).append("\n");
                 grub.append("  drivemap -s (hd0) ${root}\n");
@@ -1809,7 +2018,8 @@ public final class Main {
                 grub.append("  insmod part_msdos\n  insmod part_gpt\n");
                 grub.append(
                         "  insmod fat\n  insmod exfat\n  insmod ntfs\n  insmod ext2\n  insmod hfsplus\n");
-                grub.append("  insmod chain\n");
+                grub.append("  insmod chain\n  insmod search\n");
+                grub.append("  insmod search_fs_uuid\n");
                 grub.append("  search --no-floppy --fs-uuid --set=root ")
                         .append(puuid).append("\n");
                 grub.append("  chainloader ").append(loader).append("\n}\n");
@@ -1846,6 +2056,64 @@ public final class Main {
         return mb + "M";
     }
 
+    /** "gpt"/"msdos"/"" from a parted print. */
+    private static String tableOf(String print) {
+        for (String line : print.split("\n")) {
+            line = line.trim();
+            if (line.startsWith("Partition Table:")) {
+                return line.substring(16).trim()
+                        .toLowerCase(java.util.Locale.US);
+            }
+        }
+        return "";
+    }
+
+    /** True when the print row for dev says logical (unbootable raw). */
+    private static boolean isLogical(String print, String dev) {
+        String base = new java.io.File(dev).getName();
+        String digits = base.replaceFirst("^.*?(\\d+)$", "$1");
+        for (String line : print.split("\n")) {
+            String[] f = line.trim().split("\\s+");
+            if (f.length < 3 || !f[0].equals(digits)) {
+                continue;
+            }
+            return line.toLowerCase(java.util.Locale.US).contains("logical");
+        }
+        return false;
+    }
+
+    /** Free MBR slot kind: "primary", "logical", or null when the table
+     * is full (4 primaries, no extended). Unknown numbered rows count
+     * as used — never risk a 5th primary. */
+    private static String msdosSlot(String print) {
+        int prim = 0;
+        boolean hasExt = false;
+        for (String line : print.split("\n")) {
+            String[] f = line.trim().split("\\s+");
+            if (f.length < 3) {
+                continue;
+            }
+            try {
+                Integer.parseInt(f[0]);
+            } catch (Exception e) {
+                continue;
+            }
+            String row = line.toLowerCase(java.util.Locale.US);
+            if (row.contains("extended")) {
+                prim++;
+                hasExt = true;
+            } else if (row.contains("logical")) {
+                continue;
+            } else {
+                prim++;
+            }
+        }
+        if (prim < 4) {
+            return "primary";
+        }
+        return hasExt ? "logical" : null;
+    }
+
     /**
      * Install-alongside: never wipes the disk (no mklabel). Either takes
      * a free-space segment or shrinks apart (ext4 via e2fsck+resize2fs,
@@ -1868,6 +2136,7 @@ public final class Main {
         }
         double diskMb =
                 diskSizeMb(new java.io.File(disk).getName());
+        boolean msdos = tableOf(print).contains("msdos");
         String target = null;
         if (apart.isEmpty()) {
             double[] seg = largestFree(print, diskMb, minMb);
@@ -1890,18 +2159,42 @@ public final class Main {
                         + gb((long) (seg[1] - seg[0])));
             }
             double start = seg[0];
-            double end = wantMb > 0 ? start + wantMb : seg[1];
+            double wantEnd = wantMb > 0 ? start + wantMb : seg[1];
+            double end = Math.max(wantEnd, start + minMb);
             if (end > seg[1]) {
                 end = seg[1];
+            }
+            if (end < wantEnd) {
+                log("DBG alongside clamped " + gb(wantMb) + " -> "
+                        + gb((long) (end - start)));
             }
             if (end - start < minMb) {
                 failArg("too_small", gb(minMb));
                 return null;
             }
+            String slot = "";
+            if (msdos) {
+                slot = msdosSlot(print);
+                if (slot == null) {
+                    fail("slot_full");
+                    return null;
+                }
+            }
             java.util.Set<String> before = new java.util.HashSet<>(partitions());
-            if (execEnv(penv, new String[] {pbin + "parted", "-s", "-a",
-                            "optimal", disk, "mkpart", "system", "ext4",
-                            mib(start), mib(end)}) != 0) {
+            java.util.List<String> mk =
+                    new java.util.ArrayList<>(java.util.Arrays.asList(
+                            pbin + "parted", "-s", "-a", "optimal", disk,
+                            "mkpart"));
+            if (msdos) {
+                // MBR has no partition names: mkpart <type> <fs> <s> <e>.
+                mk.add(slot);
+            } else {
+                mk.add("system");
+            }
+            mk.add("ext4");
+            mk.add(mib(start));
+            mk.add(mib(end));
+            if (execEnv(penv, mk.toArray(new String[0])) != 0) {
                 fail("system_part");
                 return null;
             }
@@ -1941,20 +2234,29 @@ public final class Main {
                 shrinkable = 0;
             }
             double capacity = holeSize + shrinkable;
-            double wantTotal = wantMb > 0 ? wantMb : len / 2;
-            double total = Math.min(wantTotal, capacity);
+            // Clamp both ways, never fail on sizing: raise small asks
+            // to the minimum, cut oversized to capacity. Only a target
+            // that cannot even hold the minimum is a real error.
+            double total = wantMb > 0 ? wantMb : len / 2;
+            if (total < minMb) {
+                total = minMb;
+            }
+            if (total > capacity) {
+                log("DBG alongside clamped " + gb((long) total)
+                        + " -> " + gb((long) capacity));
+                total = capacity;
+            }
             if (total < minMb) {
                 failArg("too_small", gb(minMb));
                 return null;
-            }
-            if (total < wantTotal) {
-                log("DBG alongside clamped " + gb((long) wantTotal)
-                        + " -> " + gb((long) total));
             }
             double need = total - holeSize;
             if (need < 0) {
                 need = 0;
             }
+            // The tail end is a disk location too: apart reaching the
+            // very end of the disk is not a hole, clamp it as well.
+            double tailEnd = Math.min(holeEnd, diskMb - 1);
             double newEnd = info[2] - need;
             if (need <= 0) {
                 logD("alongside reusing free tail, no shrink");
@@ -2022,15 +2324,68 @@ public final class Main {
                     fail("shrink_part");
                     return null;
                 }
+            } else if (fstype.contains("btrfs")) {
+                // btrfs has no offline shrinker: resize runs online on a
+                // RW mount (the mount itself replays the log). Needs the
+                // btrfs tool and kernel support; without them fail loud.
+                if (!new java.io.File(pbin + "btrfs").exists()) {
+                    fail("shrink_fsck");
+                    return null;
+                }
+                String bmnt = WORK + "bfs";
+                new java.io.File(bmnt).mkdirs();
+                execQuiet(new String[] {"umount", "-l", bmnt});
+                boolean bok = execQuiet(new String[] {"mount", "-t",
+                                "btrfs", "-o", "rw", apart,
+                                bmnt}) == 0;
+                if (!bok) {
+                    bok = execQuiet(new String[] {"mount", "-o", "rw",
+                            apart, bmnt}) == 0;
+                }
+                if (!bok) {
+                    fail("shrink_fsck");
+                    return null;
+                }
+                int brc = execEnv(penv, new String[] {pbin + "btrfs",
+                                "filesystem", "resize",
+                                ((long) (len - need)) + "m", bmnt});
+                execQuiet(new String[] {"umount", bmnt});
+                if (brc != 0) {
+                    fail("shrink_fs");
+                    return null;
+                }
+                if (execEnv(penv, new String[] {pbin + "parted",
+                                disk, "resizepart",
+                                String.valueOf((int) info[0]),
+                                mib(newEnd)}) != 0) {
+                    fail("shrink_part");
+                    return null;
+                }
             } else {
                 log("DBG shrink unsupported fs " + fstype + " on " + apart);
                 fail("shrink_unsupported");
                 return null;
             }
             java.util.Set<String> before = new java.util.HashSet<>(partitions());
-            if (execEnv(penv, new String[] {pbin + "parted", "-s", "-a",
-                            "optimal", disk, "mkpart", "system", "ext4",
-                            mib(newEnd), mib(holeEnd)}) != 0) {
+            java.util.List<String> mk =
+                    new java.util.ArrayList<>(java.util.Arrays.asList(
+                            pbin + "parted", "-s", "-a", "optimal", disk,
+                            "mkpart"));
+            if (msdos) {
+                String slot = msdosSlot(print);
+                if (slot == null) {
+                    fail("slot_full");
+                    return null;
+                }
+                // MBR has no partition names: mkpart <type> <fs> <s> <e>.
+                mk.add(slot);
+            } else {
+                mk.add("system");
+            }
+            mk.add("ext4");
+            mk.add(mib(newEnd));
+            mk.add(mib(tailEnd));
+            if (execEnv(penv, mk.toArray(new String[0])) != 0) {
                 fail("system_part");
                 return null;
             }
@@ -2040,8 +2395,28 @@ public final class Main {
                 return null;
             }
         }
+        if (msdos && target != null) {
+            // BIOS boots the active primary: flag it, and refuse a
+            // logical target loudly instead of installing unbootable.
+            String sysprint = execParted(pbin, penv, disk);
+            if (isLogical(sysprint, target)) {
+                fail("slot_boot");
+                return null;
+            }
+            String num = target.replaceAll("^.*?(\\d+)$", "$1");
+            if (execEnv(penv, new String[] {pbin + "parted", "-s", disk,
+                            "set", num, "boot", "on"}) != 0) {
+                fail("bios_boot");
+                return null;
+            }
+        }
         String esp = findEsp(disk);
-        if (esp == null) {
+        if (msdos) {
+            // A vfat data partition is not an ESP: on MBR the BIOS
+            // path owns the boot, never touch foreign filesystems.
+            esp = null;
+        }
+        if (esp == null && !msdos) {
                 String repr = execParted(pbin, penv, disk);
                 double[] seg = largestFree(repr, diskMb, 513);
             if (seg != null && seg[1] - seg[0] >= 513) {
@@ -2071,7 +2446,6 @@ public final class Main {
         return ((long) v) + "MiB";
     }
 
-    /** Largest free segment [start, end] MiB with size >= minMb, or null. */
     /** Unpartitioned gaps [start, end] MiB from parted print + disk
      * size. Never trusts "Free Space" rows: some parted builds omit
      * them entirely (observed: 17G tail invisible). */
@@ -2107,8 +2481,13 @@ public final class Main {
             }
         }
         if (diskMb > prev) {
-            gaps.add(new double[] {prev, diskMb});
+            // Parted locations are zero-based: MiB N starts at sector
+            // N*2048, so exactly diskMb is one past the end ("outside
+            // of the device"). Keep a 1MiB margin.
+            gaps.add(new double[] {prev, diskMb - 1});
         }
+        // Drop degenerate slivers (zero/negative size artefacts).
+        gaps.removeIf(g -> g[1] - g[0] < 1);
         return gaps;
     }
 
@@ -2372,16 +2751,26 @@ public final class Main {
     }
 
     private static String out(String[] argv) {
-        return outRaw(argv, '\n');
+        return outRaw(null, argv, '\n');
     }
 
     private static String outLines(String[] argv) {
-        return outRaw(argv, '\n');
+        return outRaw(null, argv, '\n');
     }
 
-    private static String outRaw(String[] argv, char sep) {
+    private static String outEnv(String env, String[] argv) {
+        return outRaw(env, argv, '\n');
+    }
+
+    private static String outRaw(String env, String[] argv, char sep) {
         try {
-            final Process p = new ProcessBuilder(argv).start();
+            ProcessBuilder pb = new ProcessBuilder(argv);
+            if (env != null) {
+                int i = env.indexOf('=');
+                pb.environment().put(env.substring(0, i),
+                        env.substring(i + 1));
+            }
+            final Process p = pb.start();
             try {
                 p.getOutputStream().close();
             } catch (Exception ignored) {
@@ -2489,7 +2878,8 @@ public final class Main {
         }
         // Release our own mounts (lazy: never hang the exit path).
         // The live system runs from its own loop mounts, not these.
-        for (String m : new String[] {"mnt", "scan", "isomnt", "paymnt"}) {
+        for (String m : new String[] {"mnt", "scan", "isomnt", "paymnt",
+                "bfs", "measure"}) {
             try {
                 new ProcessBuilder(
                         new String[] {"umount", "-l", WORK + m}).start()

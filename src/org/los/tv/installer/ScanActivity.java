@@ -22,10 +22,8 @@ public class ScanActivity extends Activity {
     protected void onCreate(Bundle savedInstanceState) {
         super.onCreate(savedInstanceState);
         setContentView(R.layout.screen_list);
-        final String disk = getIntent().getStringExtra(DiskActivity.EXTRA_DISK);
 
-        ((TextView) findViewById(R.id.title))
-                .setText(getString(R.string.scan_title, disk));
+        ((TextView) findViewById(R.id.title)).setText("");
         TextView sub = findViewById(R.id.subtitle);
         sub.setVisibility(android.view.View.VISIBLE);
         sub.setText(R.string.part_scanning);
@@ -70,8 +68,7 @@ public class ScanActivity extends Activity {
                 goBtn.setText(R.string.next_btn);
                 Ui.focusFx(goBtn);
                 goBtn.setOnClickListener(v -> {
-                    Intent i = new Intent(this, ModeActivity.class);
-                    i.putExtra(DiskActivity.EXTRA_DISK, disk);
+                    Intent i = new Intent(this, DiskActivity.class);
                     i.putStringArrayListExtra(EXTRA_OS,
                             new ArrayList<>(oses));
                     i.putStringArrayListExtra(EXTRA_SCAN,

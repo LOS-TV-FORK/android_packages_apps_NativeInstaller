@@ -8,38 +8,21 @@ import android.provider.Settings;
 import java.io.FileWriter;
 
 /**
- * Live-session entry point: after the user finishes the setup wizard
- * (remote paired, language chosen, device provisioned), open the installer
- * instead of leaving the user on an empty live desktop. Only in live ISO
- * sessions (ro.boot.live=true, set by the live GRUB entry).
- *
- * Every step is logged to boot.log in app-private storage so a silent
- * failure can be diagnosed from the disk image afterwards.
+ * Fallback entry point: if a live session boots already provisioned
+ * (reboot after setup — the wizard will not run again), open the
+ * installer instead of an empty desktop. The primary path is the
+ * direct call from the setup wizard itself (FinishActivity, foreground,
+ * no background tricks). Only in live ISO sessions (ro.boot.live).
  */
 public class BootReceiver extends BroadcastReceiver {
     @Override
     public void onReceive(Context context, Intent intent) {
-        blog(context, "boot_completed received");
-        if (!Intent.ACTION_BOOT_COMPLETED.equals(intent.getAction())) {
+        if (intent == null
+                || !Intent.ACTION_BOOT_COMPLETED.equals(intent.getAction())) {
             return;
         }
-        new Thread(
-                        () -> {
-                            try {
-                                watch(context);
-                            } catch (Exception e) {
-                                blog(context, "watch crashed: " + e);
-                            }
-                        })
-                .start();
-    }
-
-    private void watch(Context context) {
-        Shell.Result live = Shell.sh("getprop ro.boot.live");
-        blog(context,
-                "ro.boot.live="
-                        + (live.ok() ? live.out.trim() : "ERR:" + live.err));
-        if (!live.ok() || !"true".equals(live.out.trim())) {
+        blog(context, "boot_completed received");
+        if (!isLive()) {
             // Installed system, not live: hide ourselves completely
             // (launcher icon + receiver). An app may disable its own
             // components without any permission.
@@ -63,19 +46,13 @@ public class BootReceiver extends BroadcastReceiver {
                     android.content.pm.PackageManager.DONT_KILL_APP);
             return;
         }
-        // Wait for the setup wizard (up to 30 min): either
-        // device provisioned or user setup complete.
-        for (int i = 0; i < 360; i++) {
-            if (provisioned(context)) {
-                blog(context, "provisioned, starting installer");
-                break;
-            }
-            try {
-                Thread.sleep(5000);
-            } catch (InterruptedException e) {
-                return;
-            }
+        if (!provisioned(context)) {
+            // Setup not done yet: the wizard itself will start us at
+            // its finish line. Nothing to wait for here.
+            blog(context, "not provisioned, wizard owns the start");
+            return;
         }
+        blog(context, "provisioned, starting installer");
         try {
             Intent act = new Intent(context, MainActivity.class);
             act.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK);
@@ -83,6 +60,21 @@ public class BootReceiver extends BroadcastReceiver {
             blog(context, "startActivity sent");
         } catch (Exception e) {
             blog(context, "startActivity failed: " + e);
+        }
+    }
+
+    private static boolean isLive() {
+        try {
+            java.lang.Process p = new ProcessBuilder(
+                    new String[] {"/system/bin/getprop", "ro.boot.live"})
+                    .start();
+            byte[] buf = new byte[64];
+            int n = p.getInputStream().read(buf);
+            p.waitFor();
+            return n > 0
+                    && new String(buf, 0, n).trim().equals("true");
+        } catch (Exception e) {
+            return false;
         }
     }
 
@@ -112,7 +104,7 @@ public class BootReceiver extends BroadcastReceiver {
         try (FileWriter w =
                 new FileWriter(
                         context.getFilesDir() + "/boot.log", true)) {
-            w.write(s + "\n");
+            w.write(System.currentTimeMillis() + " " + s + "\n");
         } catch (Exception ignored) {
         }
     }

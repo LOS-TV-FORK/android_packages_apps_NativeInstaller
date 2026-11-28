@@ -86,6 +86,9 @@
     <string name="inst_err_no_esp">ESP не найден, загрузчик пропущен.</string>
     <string name="inst_err_efi_create">Ошибка создания UEFI-записи.</string>
     <string name="inst_err_efi_order">Ошибка порядка UEFI-загрузки.</string>
+    <string name="inst_err_bios_boot">Ошибка установки GRUB BIOS (%1$s).</string>
+    <string name="inst_err_slot_full">Нет свободных слотов MBR (4 primary, нет extended).</string>
+    <string name="inst_err_slot_boot">Система встала на logical-раздел, BIOS с него не грузится.</string>
     <string name="status_ok">готово</string>
     <string name="status_error">ошибка</string>
     <string name="refresh_btn">Обновить</string>
